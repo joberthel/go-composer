@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -396,8 +397,10 @@ func TestSleepContext(t *testing.T) {
 type wrappedTransport struct{ http.RoundTripper }
 
 func TestDefaultHTTPClient(t *testing.T) {
+	var cache defaultClientCache
 	base := &http.Transport{}
-	client := newDefaultHTTPClient(base)
+
+	client := cache.get(base)
 	testassert.Equal(t, 30*time.Second, client.Timeout)
 	transport, ok := client.Transport.(*http.Transport)
 	testassert.True(t, ok)
@@ -405,12 +408,75 @@ func TestDefaultHTTPClient(t *testing.T) {
 	testassert.True(t, transport != base, "the base transport is cloned, not changed")
 	testassert.NotNil(t, transport.DialContext)
 	testassert.Nil(t, base.DialContext)
-	testassert.Same(t, defaultHTTPClient, New(PackagistURL, nil).client())
+	testassert.Same(t, client, cache.get(base))
+
+	testassert.Same(t, defaultClients.get(http.DefaultTransport), New(PackagistURL, nil).client())
 }
 
-func TestDefaultHTTPClientKeepsWrappedTransport(t *testing.T) {
-	wrapped := wrappedTransport{http.DefaultTransport}
-	client := newDefaultHTTPClient(wrapped)
+func TestDefaultHTTPClientFollowsReplacedTransport(t *testing.T) {
+	var cache defaultClientCache
+	first := cache.get(&http.Transport{})
+
+	replacement := &http.Transport{MaxIdleConns: 7}
+	second := cache.get(replacement)
+	testassert.True(t, second != first, "a replaced transport is cloned again")
+	testassert.Equal(t, 7, second.Transport.(*http.Transport).MaxIdleConns)
+	testassert.Same(t, second, cache.get(replacement))
+}
+
+func TestDefaultHTTPClientUsesWrappedTransportAsItIs(t *testing.T) {
+	var cache defaultClientCache
+	client := cache.get(wrappedTransport{http.DefaultTransport})
+	testassert.Same(t, plainHTTPClient, client)
+	testassert.Nil(t, client.Transport)
 	testassert.Equal(t, 30*time.Second, client.Timeout)
-	testassert.Equal(t, http.RoundTripper(wrapped), client.Transport)
+}
+
+func TestDefaultHTTPClientKeepsDialer(t *testing.T) {
+	var cache defaultClientCache
+	var left time.Duration
+	errDialed := errors.New("dialed")
+	base := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		deadline, ok := ctx.Deadline()
+		testassert.True(t, ok)
+		left = time.Until(deadline)
+		return nil, errDialed
+	}}
+
+	transport := cache.get(base).Transport.(*http.Transport)
+	_, err := transport.DialContext(context.Background(), "tcp", "repo.example:443")
+	testassert.ErrorIs(t, err, errDialed)
+	testassert.True(t, left > 0 && left <= connectTimeout, "the dialer gets the connect timeout as its deadline")
+}
+
+func TestDefaultHTTPClientKeepsDeprecatedDial(t *testing.T) {
+	var cache defaultClientCache
+	base := &http.Transport{Dial: func(string, string) (net.Conn, error) { return nil, errors.New("dialed") }}
+
+	transport := cache.get(base).Transport.(*http.Transport)
+	testassert.Nil(t, transport.DialContext)
+	testassert.NotNil(t, transport.Dial)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A transport installed after this package was initialized, as a mock or a
+// tracing wrapper is, must receive the requests.
+func TestDefaultHTTPClientSendsThroughReplacedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	hits := 0
+	http.DefaultTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		hits++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+	})
+
+	body, status, err := New("http://repo.invalid", nil).get(context.Background(), "http://repo.invalid/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusOK, status)
+	testassert.Equal(t, `{}`, string(body))
+	testassert.Equal(t, 1, hits)
 }

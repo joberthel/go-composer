@@ -211,6 +211,12 @@ Set `Client.HTTPClient` to control timeouts, transport, proxies, etc. When
 unset, a client with a 10s connect timeout and a 30s timeout per attempt is
 used.
 
+That default client is a copy of `http.DefaultTransport`, made on the first
+request and again when `http.DefaultTransport` is replaced. A replacement that
+is not an `*http.Transport`, such as a mock or a tracing wrapper, is used as it
+is, without the connect timeout. A change to a field of `http.DefaultTransport`
+after the first request is not picked up.
+
 ```go
 repo := repository.New("https://repo.example.com", auth)
 repo.HTTPClient = &http.Client{Timeout: 10 * time.Second}

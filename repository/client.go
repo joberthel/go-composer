@@ -56,27 +56,68 @@ func New(repoURL string, auth *composer.Auth) *Client {
 // URL returns the repository's canonical base URL.
 func (c *Client) URL() string { return c.url }
 
-var defaultHTTPClient = newDefaultHTTPClient(http.DefaultTransport)
+// plainHTTPClient sends through http.DefaultTransport as it is at the time of
+// the request.
+var plainHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
-// newDefaultHTTPClient gives up on an unanswered connect after 10s, as
-// Composer does, so a retry starts before the 30s request timeout runs out.
-// When base is not an *http.Transport, such as a wrapper an application
-// installed as http.DefaultTransport, it is used as it is.
-func newDefaultHTTPClient(base http.RoundTripper) *http.Client {
-	transport, ok := base.(*http.Transport)
+var defaultClients defaultClientCache
+
+// defaultClientCache holds the client used when Client.HTTPClient is nil: a
+// clone of http.DefaultTransport which gives up on an unanswered connect after
+// 10s, as Composer does, so a retry starts before the 30s request timeout runs
+// out.
+//
+// The clone is made on the first request and again when http.DefaultTransport
+// has been replaced, so that a transport an application installs or configures
+// at startup is not ignored. A replacement that is not an *http.Transport, such
+// as a mock or a tracing wrapper, cannot be cloned and is used as it is.
+type defaultClientCache struct {
+	mu     sync.Mutex
+	base   *http.Transport // the transport client was cloned from
+	client *http.Client
+}
+
+func (d *defaultClientCache) get(current http.RoundTripper) *http.Client {
+	base, ok := current.(*http.Transport)
 	if !ok {
-		return &http.Client{Transport: base, Timeout: 30 * time.Second}
+		return plainHTTPClient
 	}
-	transport = transport.Clone()
-	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
-	return &http.Client{Transport: transport, Timeout: 30 * time.Second}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.base != base {
+		if d.client != nil {
+			d.client.CloseIdleConnections()
+		}
+		d.base, d.client = base, &http.Client{Transport: withConnectTimeout(base.Clone()), Timeout: 30 * time.Second}
+	}
+	return d.client
+}
+
+// withConnectTimeout limits the transport's dialer to connectTimeout. The
+// dialer the transport came with is kept and only given a deadline. A
+// transport which only sets the deprecated Dial cannot be given one and is
+// left alone.
+func withConnectTimeout(transport *http.Transport) *http.Transport {
+	dial := transport.DialContext
+	if dial == nil && transport.Dial == nil {
+		dial = (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext
+	}
+	if dial != nil {
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+			defer cancel()
+			return dial(ctx, network, addr)
+		}
+	}
+	return transport
 }
 
 func (c *Client) client() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return defaultHTTPClient
+	return defaultClients.get(http.DefaultTransport)
 }
 
 // packagesJSONURL returns the URL of the repository root file, appending
