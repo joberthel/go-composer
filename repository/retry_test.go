@@ -1,0 +1,354 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/shyim/go-composer/internal/testassert"
+)
+
+// newRetryRepo answers each request with respond(n), n counting from 1, and
+// records the waits between attempts.
+func newRetryRepo(t *testing.T, respond func(w http.ResponseWriter, r *http.Request, n int)) (*Client, *atomic.Int32, *[]time.Duration) {
+	t.Helper()
+	var calls atomic.Int32
+	repo, _ := newTestRepo(t, func(w http.ResponseWriter, r *http.Request) {
+		respond(w, r, int(calls.Add(1)))
+	}, nil)
+	var delays []time.Duration
+	repo.sleepFunc = func(_ context.Context, d time.Duration) error {
+		delays = append(delays, d)
+		return nil
+	}
+	return repo, &calls, &delays
+}
+
+func TestGetRetriesRetryableStatus(t *testing.T) {
+	repo, calls, delays := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	body, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusOK, status)
+	testassert.Equal(t, `{}`, string(body))
+	testassert.Equal(t, int32(3), calls.Load())
+	testassert.Equal(t, []time.Duration{0, 100 * time.Millisecond}, *delays)
+}
+
+func TestGetReturnsLastResponseAfterMaxRetries(t *testing.T) {
+	repo, calls, delays := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.WriteHeader(http.StatusBadGateway)
+	})
+
+	_, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusBadGateway, status)
+	testassert.Equal(t, int32(4), calls.Load())
+	testassert.Equal(t, []time.Duration{0, 100 * time.Millisecond, 500 * time.Millisecond}, *delays)
+}
+
+func TestGetDoesNotRetryOtherStatus(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+				w.WriteHeader(status)
+			})
+
+			_, got, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+			testassert.RequireNoError(t, err)
+			testassert.Equal(t, status, got)
+			testassert.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
+func TestGetHonorsRetryAfter(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		retryAfter string
+		calls      int32
+		delays     []time.Duration
+	}{
+		{"rate limit with delay", http.StatusTooManyRequests, "2", 2, []time.Duration{2 * time.Second}},
+		{"rate limit beyond the cap", http.StatusTooManyRequests, "120", 1, nil},
+		{"retryable status beyond the cap", http.StatusServiceUnavailable, "120", 2, []time.Duration{0}},
+		{"zero delay", http.StatusServiceUnavailable, "0", 2, []time.Duration{0}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, calls, delays := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+				if n == 1 {
+					w.Header().Set("Retry-After", tc.retryAfter)
+					w.WriteHeader(tc.status)
+					return
+				}
+				_, _ = w.Write([]byte(`{}`))
+			})
+
+			_, _, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+			testassert.RequireNoError(t, err)
+			testassert.Equal(t, tc.calls, calls.Load())
+			testassert.Equal(t, tc.delays, *delays)
+		})
+	}
+}
+
+func TestGetWaitsWithoutSleepFunc(t *testing.T) {
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	repo.sleepFunc = nil
+
+	_, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusOK, status)
+	testassert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetDoesNotRetryTruncatedBody(t *testing.T) {
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.Header().Set("Content-Length", "10")
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	_, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	testassert.Equal(t, http.StatusOK, status)
+	testassert.Equal(t, int32(1), calls.Load())
+}
+
+func TestPostIsNotRetried(t *testing.T) {
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	_, status, err := repo.post(context.Background(), repo.URL()+"/advisories.json", url.Values{"packages[]": {"acme/lib"}})
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusServiceUnavailable, status)
+	testassert.Equal(t, int32(1), calls.Load())
+}
+
+func TestGetRetriesResetConnection(t *testing.T) {
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			testassert.RequireNoError(t, err)
+			// A zero linger closes with RST instead of FIN.
+			testassert.RequireNoError(t, conn.(*net.TCPConn).SetLinger(0))
+			_ = conn.Close()
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	_, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusOK, status)
+	testassert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetRetriesTimeout(t *testing.T) {
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, r *http.Request, n int) {
+		if n == 1 {
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	repo.HTTPClient.Timeout = 100 * time.Millisecond
+
+	_, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusOK, status)
+	testassert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetReportsAttemptsWhenGivingUp(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	testassert.RequireNoError(t, err)
+	addr := listener.Addr().String()
+	testassert.RequireNoError(t, listener.Close())
+
+	repo := New("http://"+addr, nil)
+	waits := 0
+	repo.sleepFunc = func(context.Context, time.Duration) error {
+		waits++
+		return nil
+	}
+
+	_, _, err = repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.Error(t, err)
+	testassert.Contains(t, err.Error(), "gave up after 4 attempts")
+	testassert.ErrorIs(t, err, syscall.ECONNREFUSED)
+	testassert.Equal(t, 3, waits)
+}
+
+func TestGetStopsWhenContextIsDone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	repo, calls, delays := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		cancel()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	_, _, _ = repo.get(ctx, repo.URL()+"/packages.json")
+	testassert.Equal(t, int32(1), calls.Load())
+	testassert.Empty(t, *delays)
+}
+
+func TestGetDoesNotReportRetriesAsExhaustedWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, r *http.Request, n int) {
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	})
+
+	_, _, err := repo.get(ctx, repo.URL()+"/packages.json")
+	testassert.ErrorIs(t, err, context.Canceled)
+	testassert.NotContains(t, err.Error(), "gave up")
+	testassert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetRetriesRefusedProxyConnect(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	testassert.RequireNoError(t, err)
+	proxyURL := &url.URL{Scheme: "http", Host: listener.Addr().String()}
+	testassert.RequireNoError(t, listener.Close())
+
+	repo := New("http://repo.example", nil)
+	repo.HTTPClient = &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	waits := 0
+	repo.sleepFunc = func(context.Context, time.Duration) error {
+		waits++
+		return nil
+	}
+
+	_, _, err = repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.ErrorIs(t, err, syscall.ECONNREFUSED)
+	testassert.Contains(t, err.Error(), "proxyconnect")
+	testassert.Equal(t, 3, waits)
+}
+
+func TestGetStopsWhenWaitIsCanceled(t *testing.T) {
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	repo.sleepFunc = func(context.Context, time.Duration) error { return context.Canceled }
+
+	_, _, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.ErrorIs(t, err, context.Canceled)
+	testassert.Equal(t, int32(1), calls.Load())
+}
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return false }
+
+func TestIsRetryableError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"unresolvable host", &url.Error{Op: "Get", Err: &net.DNSError{Err: "no such host", Name: "repo.example"}}, true},
+		{"refused connect", &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, true},
+		{"reset connection", &net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, true},
+		{"broken pipe", &net.OpError{Op: "write", Err: os.NewSyscallError("write", syscall.EPIPE)}, true},
+		{"timeout", &url.Error{Op: "Get", Err: timeoutError{}}, true},
+		{"refused proxy connect", &url.Error{Op: "Get", Err: &net.OpError{Op: "proxyconnect", Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}}}, true},
+		{"refused read", &net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNREFUSED)}, false},
+		{"refused read behind a proxy", &net.OpError{Op: "proxyconnect", Err: &net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNREFUSED)}}, false},
+		{"other error", errors.New("unexpected EOF"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testassert.Equal(t, tc.want, isRetryableError(tc.err))
+		})
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		value string
+		want  time.Duration
+		ok    bool
+	}{
+		{"", 0, false},
+		{"5", 5 * time.Second, true},
+		{"999999999", 999999999 * time.Second, true},
+		{"1000000000", 0, false},
+		{"-1", 0, false},
+		{"soon", 0, false},
+		{"Fri, 04 Dec 2026 12:00:30 GMT", 30 * time.Second, true},
+		{"Friday, 04-Dec-26 12:00:30 GMT", 30 * time.Second, true},
+		{"Fri Dec  4 12:00:30 2026", 30 * time.Second, true},
+		{"Fri, 04 Dec 2026 11:00:00 GMT", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			got, ok := parseRetryAfter(tc.value, now)
+			testassert.Equal(t, tc.ok, ok)
+			testassert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestSleepContext(t *testing.T) {
+	testassert.NoError(t, sleepContext(context.Background(), 0))
+	testassert.NoError(t, sleepContext(context.Background(), time.Millisecond))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	testassert.ErrorIs(t, sleepContext(ctx, 0), context.Canceled)
+	testassert.ErrorIs(t, sleepContext(ctx, time.Hour), context.Canceled)
+}
+
+type wrappedTransport struct{ http.RoundTripper }
+
+func TestDefaultHTTPClient(t *testing.T) {
+	base := &http.Transport{}
+	client := newDefaultHTTPClient(base)
+	testassert.Equal(t, 30*time.Second, client.Timeout)
+	transport, ok := client.Transport.(*http.Transport)
+	testassert.True(t, ok)
+	testassert.RequireNotNil(t, transport)
+	testassert.True(t, transport != base, "the base transport is cloned, not changed")
+	testassert.NotNil(t, transport.DialContext)
+	testassert.Nil(t, base.DialContext)
+	testassert.Same(t, defaultHTTPClient, New(PackagistURL, nil).client())
+}
+
+func TestDefaultHTTPClientKeepsWrappedTransport(t *testing.T) {
+	wrapped := wrappedTransport{http.DefaultTransport}
+	client := newDefaultHTTPClient(wrapped)
+	testassert.Equal(t, 30*time.Second, client.Timeout)
+	testassert.Equal(t, http.RoundTripper(wrapped), client.Transport)
+}

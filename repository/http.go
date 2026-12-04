@@ -3,14 +3,16 @@ package repository
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // get performs a GET, attaching auth headers for the request origin, and
-// returns the body and status code.
+// returns the body and status code. Transient failures are retried, see do.
 func (c *Client) get(ctx context.Context, reqURL string) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -29,21 +31,69 @@ func (c *Client) post(ctx context.Context, reqURL string, form url.Values) ([]by
 	return c.do(req)
 }
 
+// do sends req and reads the response body. A GET is retried up to maxRetries
+// times on the transport errors and status codes Composer retries; the last
+// attempt's result is returned.
 func (c *Client) do(req *http.Request) ([]byte, int, error) {
 	c.applyAuth(req)
 
+	if req.Method != http.MethodGet {
+		body, status, _, err := c.send(req)
+		return body, status, err
+	}
+
+	ctx := req.Context()
+	for attempt := 1; ; attempt++ {
+		body, status, header, err := c.send(req.Clone(ctx))
+		if ctx.Err() != nil {
+			return body, status, err
+		}
+		if attempt > maxRetries {
+			if err != nil {
+				err = fmt.Errorf("%w (gave up after %d attempts)", err, attempt)
+			}
+			return body, status, err
+		}
+
+		var delay time.Duration
+		var retryable bool
+		if err != nil {
+			delay, retryable = backoff(attempt), isRetryableError(err)
+		} else {
+			delay, retryable = statusRetryDelay(status, header, attempt, time.Now())
+		}
+		if !retryable {
+			return body, status, err
+		}
+
+		// The pooled connection may be what failed, so the retry opens a new one.
+		c.client().CloseIdleConnections()
+		if err := c.sleep(ctx, delay); err != nil {
+			return nil, 0, err
+		}
+	}
+}
+
+func (c *Client) send(req *http.Request) ([]byte, int, http.Header, error) {
 	resp, err := c.client().Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	defer resp.Body.Close()
 
 	const maxBodySize = 50 * 1024 * 1024 // 50MB limit
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, resp.Header, err
 	}
-	return body, resp.StatusCode, nil
+	return body, resp.StatusCode, resp.Header, nil
+}
+
+func (c *Client) sleep(ctx context.Context, d time.Duration) error {
+	if c.sleepFunc != nil {
+		return c.sleepFunc(ctx, d)
+	}
+	return sleepContext(ctx, d)
 }
 
 // applyAuth attaches credentials from the associated auth.json that match the

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -28,12 +29,15 @@ var ErrListingNotSupported = errors.New("repository does not support package lis
 // as packagist.org or a private Satis/Packagist instance) speaking the V2
 // metadata protocol.
 type Client struct {
-	// HTTPClient is used for all requests. When nil a client with a sane
-	// timeout is used.
+	// HTTPClient is used for all requests. When nil a client with a 10s
+	// connect timeout and a 30s timeout per attempt is used. GET requests are
+	// retried on transient failures with either client.
 	HTTPClient *http.Client
 
 	url  string         // canonical base URL, no trailing slash
 	auth *composer.Auth // optional credentials applied per origin
+
+	sleepFunc func(context.Context, time.Duration) error // waits between retries, nil = sleepContext
 
 	mu   sync.Mutex
 	root *RootFile
@@ -51,7 +55,21 @@ func New(repoURL string, auth *composer.Auth) *Client {
 // URL returns the repository's canonical base URL.
 func (c *Client) URL() string { return c.url }
 
-var defaultHTTPClient = &http.Client{Timeout: 30 * time.Second}
+var defaultHTTPClient = newDefaultHTTPClient(http.DefaultTransport)
+
+// newDefaultHTTPClient gives up on an unanswered connect after 10s, as
+// Composer does, so a retry starts before the 30s request timeout runs out.
+// When base is not an *http.Transport, such as a wrapper an application
+// installed as http.DefaultTransport, it is used as it is.
+func newDefaultHTTPClient(base http.RoundTripper) *http.Client {
+	transport, ok := base.(*http.Transport)
+	if !ok {
+		return &http.Client{Transport: base, Timeout: 30 * time.Second}
+	}
+	transport = transport.Clone()
+	transport.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	return &http.Client{Transport: transport, Timeout: 30 * time.Second}
+}
 
 func (c *Client) client() *http.Client {
 	if c.HTTPClient != nil {

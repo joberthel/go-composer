@@ -208,11 +208,30 @@ request origin, following Composer's conventions:
 ## Custom HTTP client
 
 Set `Client.HTTPClient` to control timeouts, transport, proxies, etc. When
-unset, a client with a 30s timeout is used.
+unset, a client with a 10s connect timeout and a 30s timeout per attempt is
+used.
 
 ```go
 repo := repository.New("https://repo.example.com", auth)
 repo.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 ```
+
+## Retries
+
+GET requests are retried like Composer retries them, with either client.
+POST requests, such as the security advisories API, are sent once.
+
+- Up to 3 retries: the first right away, the second after 100ms, the rest
+  after 500ms.
+- Transport errors: an unresolvable host, a failed connect, a timeout, and a
+  connection that was reset or broke while sending.
+- Status codes 423, 425, 500, 502, 503, 504, 507 and 510.
+  A 429 only when it carries a `Retry-After` header.
+- `Retry-After`, as seconds or as an HTTP date, is waited out up to 60s.
+  A longer interval falls back to the delays above, or fails a 429.
+
+Each retry opens a new connection. When the retries run out, the last
+response is returned, or the last error with the number of attempts.
+Cancelling the context stops the retries.
 
 To host your own repository, see [Serving a repository](./repository-server.md).
