@@ -32,8 +32,8 @@ func (c *Client) post(ctx context.Context, reqURL string, form url.Values) ([]by
 }
 
 // do sends req and reads the response body. A GET is retried up to maxRetries
-// times on the transport errors and status codes Composer retries; the last
-// attempt's result is returned.
+// times on a transport error and on the status codes Composer retries; the
+// last attempt's result is returned.
 func (c *Client) do(req *http.Request) ([]byte, int, error) {
 	c.applyAuth(req)
 
@@ -66,7 +66,7 @@ func (c *Client) do(req *http.Request) ([]byte, int, error) {
 			return body, status, err
 		}
 
-		// The pooled connection may be what failed, so the retry opens a new one.
+		// The pooled connection may be what failed, so the retry must not reuse it.
 		c.client().CloseIdleConnections()
 		if err := c.sleep(ctx, delay); err != nil {
 			return nil, 0, err

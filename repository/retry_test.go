@@ -2,11 +2,15 @@ package repository
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"sync/atomic"
@@ -125,7 +129,22 @@ func TestGetWaitsWithoutSleepFunc(t *testing.T) {
 	testassert.Equal(t, int32(2), calls.Load())
 }
 
-func TestGetDoesNotRetryTruncatedBody(t *testing.T) {
+func TestGetRetriesTruncatedBody(t *testing.T) {
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			w.Header().Set("Content-Length", "10")
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	body, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusOK, status)
+	testassert.Equal(t, `{}`, string(body))
+	testassert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetReturnsLastErrorWhenBodyStaysTruncated(t *testing.T) {
 	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
 		w.Header().Set("Content-Length", "10")
 		_, _ = w.Write([]byte(`{}`))
@@ -133,8 +152,9 @@ func TestGetDoesNotRetryTruncatedBody(t *testing.T) {
 
 	_, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
 	testassert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	testassert.Contains(t, err.Error(), "gave up after 4 attempts")
 	testassert.Equal(t, http.StatusOK, status)
-	testassert.Equal(t, int32(1), calls.Load())
+	testassert.Equal(t, int32(4), calls.Load())
 }
 
 func TestPostIsNotRetried(t *testing.T) {
@@ -165,6 +185,44 @@ func TestGetRetriesResetConnection(t *testing.T) {
 	testassert.RequireNoError(t, err)
 	testassert.Equal(t, http.StatusOK, status)
 	testassert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetRetriesConnectionClosedWithoutResponse(t *testing.T) {
+	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, n int) {
+		if n == 1 {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			testassert.RequireNoError(t, err)
+			_ = conn.Close()
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	_, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusOK, status)
+	testassert.Equal(t, int32(2), calls.Load())
+}
+
+func TestGetDoesNotRetryUntrustedCertificate(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // the server logs the handshake the client rejects
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	repo := New(srv.URL, nil)
+	repo.HTTPClient = &http.Client{Transport: &http.Transport{}} // does not trust the test certificate
+	waits := 0
+	repo.sleepFunc = func(context.Context, time.Duration) error {
+		waits++
+		return nil
+	}
+
+	_, _, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	var certErr *tls.CertificateVerificationError
+	testassert.True(t, errors.As(err, &certErr))
+	testassert.NotContains(t, err.Error(), "gave up")
+	testassert.Equal(t, 0, waits)
 }
 
 func TestGetRetriesTimeout(t *testing.T) {
@@ -199,7 +257,10 @@ func TestGetReportsAttemptsWhenGivingUp(t *testing.T) {
 	_, _, err = repo.get(context.Background(), repo.URL()+"/packages.json")
 	testassert.Error(t, err)
 	testassert.Contains(t, err.Error(), "gave up after 4 attempts")
-	testassert.ErrorIs(t, err, syscall.ECONNREFUSED)
+	// The errno of a refused connect differs by platform, the failed dial does not.
+	var opErr *net.OpError
+	testassert.True(t, errors.As(err, &opErr))
+	testassert.Equal(t, "dial", opErr.Op)
 	testassert.Equal(t, 3, waits)
 }
 
@@ -249,8 +310,9 @@ func TestGetRetriesRefusedProxyConnect(t *testing.T) {
 	}
 
 	_, _, err = repo.get(context.Background(), repo.URL()+"/packages.json")
-	testassert.ErrorIs(t, err, syscall.ECONNREFUSED)
-	testassert.Contains(t, err.Error(), "proxyconnect")
+	var opErr *net.OpError
+	testassert.True(t, errors.As(err, &opErr))
+	testassert.Equal(t, "proxyconnect", opErr.Op)
 	testassert.Equal(t, 3, waits)
 }
 
@@ -279,13 +341,13 @@ func TestIsRetryableError(t *testing.T) {
 	}{
 		{"unresolvable host", &url.Error{Op: "Get", Err: &net.DNSError{Err: "no such host", Name: "repo.example"}}, true},
 		{"refused connect", &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, true},
-		{"reset connection", &net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, true},
-		{"broken pipe", &net.OpError{Op: "write", Err: os.NewSyscallError("write", syscall.EPIPE)}, true},
-		{"timeout", &url.Error{Op: "Get", Err: timeoutError{}}, true},
 		{"refused proxy connect", &url.Error{Op: "Get", Err: &net.OpError{Op: "proxyconnect", Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}}}, true},
-		{"refused read", &net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNREFUSED)}, false},
-		{"refused read behind a proxy", &net.OpError{Op: "proxyconnect", Err: &net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNREFUSED)}}, false},
-		{"other error", errors.New("unexpected EOF"), false},
+		{"reset connection", &net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, true},
+		{"timeout", &url.Error{Op: "Get", Err: timeoutError{}}, true},
+		{"closed without a response", &url.Error{Op: "Get", Err: io.EOF}, true},
+		{"truncated body", io.ErrUnexpectedEOF, true},
+		{"any other error", errors.New("stream error: stream ID 1; INTERNAL_ERROR"), true},
+		{"untrusted certificate", &url.Error{Op: "Get", Err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

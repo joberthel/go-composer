@@ -218,20 +218,25 @@ repo.HTTPClient = &http.Client{Timeout: 10 * time.Second}
 
 ## Retries
 
-GET requests are retried like Composer retries them, with either client.
-POST requests, such as the security advisories API, are sent once.
+GET requests are retried on transient failures, with either client. The
+status codes and the delays are the ones Composer uses; transport errors are
+retried more freely. POST requests, such as the security advisories API, are
+sent once.
 
 - Up to 3 retries: the first right away, the second after 100ms, the rest
   after 500ms.
-- Transport errors: an unresolvable host, a failed connect, a timeout, and a
-  connection that was reset or broke while sending.
+- Transport errors: all of them, such as a failed connect, a timeout, a
+  connection that was reset or closed without a response, and a truncated
+  body. Only a certificate that fails verification is not retried.
 - Status codes 423, 425, 500, 502, 503, 504, 507 and 510.
   A 429 only when it carries a `Retry-After` header.
 - `Retry-After`, as seconds or as an HTTP date, is waited out up to 60s.
   A longer interval falls back to the delays above, or fails a 429.
 
-Each retry opens a new connection. When the retries run out, the last
-response is returned, or the last error with the number of attempts.
-Cancelling the context stops the retries.
+Before a retry the client's idle connections are closed, also those of a
+client set as `Client.HTTPClient`, so the retry does not reuse the connection
+that failed. When the retries run out, the last response is returned, or the
+last error with the number of attempts. Cancelling the context stops the
+retries.
 
 To host your own repository, see [Serving a repository](./repository-server.md).

@@ -2,17 +2,18 @@ package repository
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
-	"net"
 	"net/http"
 	"slices"
 	"strconv"
-	"syscall"
 	"time"
 )
 
-// The retry policy follows Composer's CurlDownloader, so a repository that
-// Composer copes with does not fail here.
+// The status codes, the delays and the Retry-After handling follow Composer's
+// CurlDownloader, so a repository that Composer copes with does not fail here.
+// Transport errors are retried more freely than Composer does, see
+// isRetryableError.
 const (
 	maxRetries = 3
 
@@ -45,38 +46,14 @@ func backoff(retry int) time.Duration {
 	}
 }
 
-// isRetryableError reports whether a transport error is one of the failures
-// Composer retries: an unresolvable host, a failed connect, a timeout, or a
-// connection that was reset or broke while sending.
+// isRetryableError reports whether a transport error is worth another attempt.
+// Every one is, except a certificate that fails verification, which a retry
+// cannot change. Composer retries only a list of errors, which leaves out a
+// connection closed without a response and a truncated body, though a GET can
+// be repeated after either.
 func isRetryableError(err error) bool {
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return true
-	}
-	if isDialError(err) {
-		return true
-	}
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
-// isDialError reports whether a failed connect is anywhere in err. A proxied
-// request wraps it as OpError{Op: "proxyconnect", Err: OpError{Op: "dial"}},
-// and errors.As stops at the outer OpError.
-func isDialError(err error) bool {
-	for {
-		var opErr *net.OpError
-		if !errors.As(err, &opErr) {
-			return false
-		}
-		if opErr.Op == "dial" {
-			return true
-		}
-		err = opErr.Err
-	}
+	var certErr *tls.CertificateVerificationError
+	return !errors.As(err, &certErr)
 }
 
 // statusRetryDelay decides whether a response is retried and how long to wait

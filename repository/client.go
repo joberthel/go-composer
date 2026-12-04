@@ -31,7 +31,8 @@ var ErrListingNotSupported = errors.New("repository does not support package lis
 type Client struct {
 	// HTTPClient is used for all requests. When nil a client with a 10s
 	// connect timeout and a 30s timeout per attempt is used. GET requests are
-	// retried on transient failures with either client.
+	// retried on transient failures with either client, and a retry first
+	// closes the client's idle connections.
 	HTTPClient *http.Client
 
 	url  string         // canonical base URL, no trailing slash
