@@ -169,6 +169,35 @@ func TestPostIsNotRetried(t *testing.T) {
 	testassert.Equal(t, int32(1), calls.Load())
 }
 
+func TestGetIsNotRetriedWhenRetriesAreDisabled(t *testing.T) {
+	repo, calls, delays := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	repo.DisableRetries = true
+
+	_, status, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	testassert.RequireNoError(t, err)
+	testassert.Equal(t, http.StatusServiceUnavailable, status)
+	testassert.Equal(t, int32(1), calls.Load())
+	testassert.Empty(t, *delays)
+}
+
+func TestGetReturnsErrorAsItIsWhenRetriesAreDisabled(t *testing.T) {
+	repo, calls, delays := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		testassert.RequireNoError(t, err)
+		_ = conn.Close()
+	})
+	repo.DisableRetries = true
+
+	_, _, err := repo.get(context.Background(), repo.URL()+"/packages.json")
+	// The error of the HTTP client itself, not one wrapped with the attempts.
+	_, isURLError := err.(*url.Error)
+	testassert.True(t, isURLError)
+	testassert.Equal(t, int32(1), calls.Load())
+	testassert.Empty(t, *delays)
+}
+
 func TestGetRetriesResetConnection(t *testing.T) {
 	repo, calls, _ := newRetryRepo(t, func(w http.ResponseWriter, _ *http.Request, n int) {
 		if n == 1 {

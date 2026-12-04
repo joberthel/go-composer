@@ -32,12 +32,12 @@ func (c *Client) post(ctx context.Context, reqURL string, form url.Values) ([]by
 }
 
 // do sends req and reads the response body. A GET is retried up to maxRetries
-// times on a transport error and on the status codes Composer retries; the
-// last attempt's result is returned.
+// times on a transport error and on the status codes Composer retries, unless
+// DisableRetries is set; the last attempt's result is returned.
 func (c *Client) do(req *http.Request) ([]byte, int, error) {
 	c.applyAuth(req)
 
-	if req.Method != http.MethodGet {
+	if req.Method != http.MethodGet || c.DisableRetries {
 		body, status, _, err := c.send(req)
 		return body, status, err
 	}

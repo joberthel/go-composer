@@ -35,6 +35,10 @@ type Client struct {
 	// closes the client's idle connections.
 	HTTPClient *http.Client
 
+	// DisableRetries sends every request once and returns its result as it
+	// is, for a caller which retries itself or must not wait.
+	DisableRetries bool
+
 	url  string         // canonical base URL, no trailing slash
 	auth *composer.Auth // optional credentials applied per origin
 

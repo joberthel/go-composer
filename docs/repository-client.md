@@ -245,4 +245,17 @@ that failed. When the retries run out, the last response is returned, or the
 last error with the number of attempts. Cancelling the context stops the
 retries.
 
+A request can wait for up to 60s three times when a server sends `Retry-After`,
+and for four timeouts when it does not answer. Pass a context with a deadline
+to limit that, or turn the retries off, for example when the caller retries
+itself:
+
+```go
+repo := repository.New("https://repo.example.com", auth)
+repo.DisableRetries = true
+```
+
+Every request is then sent once, and its response or error is returned as it
+is.
+
 To host your own repository, see [Serving a repository](./repository-server.md).
